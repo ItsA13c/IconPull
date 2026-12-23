@@ -1,0 +1,67 @@
+name: Build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build test IPAs (iOS 17 and iOS 26 asset catalogs)
+        run: |
+          python3 Tests/make_fixture.py /tmp/f17
+          FIXTURE_TARGET=26.0 python3 Tests/make_fixture.py /tmp/f26
+      - name: Run the extractor in the iOS simulator
+        run: |
+          T=arm64-apple-ios17.0-simulator
+          xcrun -sdk iphonesimulator clang -target $T -fobjc-arc -Wall -Werror -c IconPull/CatalogReader.m -o /tmp/reader.o
+          xcrun -sdk iphonesimulator swiftc -target $T -import-objc-header IconPull/CatalogReader.h \
+            IconPull/ZipArchive.swift IconPull/IconExtractor.swift Tests/main.swift /tmp/reader.o -o /tmp/extract-test
+          UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; print([d['udid'] for r,l in json.load(sys.stdin)['devices'].items() if 'iOS' in r for d in l if 'iPhone' in d['name']][-1])")
+          xcrun simctl spawn --standalone "$UDID" /tmp/extract-test /tmp/f17/Demo.ipa /tmp/f26/Demo.ipa
+
+  build:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build for generic iOS (unsigned)
+        run: |
+          VERSION=1.0
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then VERSION="${GITHUB_REF_NAME#v}"; fi
+          xcodebuild -project IconPull.xcodeproj -scheme IconPull -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+      - name: Package IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/IconPull.app Payload/
+          xcrun lipo -archs Payload/IconPull.app/IconPull
+          plutil -p Payload/IconPull.app/Info.plist
+          zip -qry IconPull.ipa Payload
+          unzip -l IconPull.ipa
+      - uses: actions/upload-artifact@v5
+        with:
+          name: IconPull
+          path: IconPull.ipa
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: IconPull
+      - run: gh release create "$GITHUB_REF_NAME" IconPull.ipa --repo "$GITHUB_REPOSITORY" --title "IconPull ${GITHUB_REF_NAME#v}" --notes "Unsigned IPA (iOS 17+). Install it with a sideloading tool that signs it for your device."
+        env:
+          GH_TOKEN: ${{ github.token }}
